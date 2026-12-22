@@ -177,6 +177,7 @@ public:
                     ", offset_pos: {}",
                     _data.size, _num_elems, _offsets_pos);
         }
+        _offset_table = reinterpret_cast<const uint8_t*>(_data.data + _offsets_pos);
         _parsed = true;
 
         return Status::OK();
@@ -316,28 +317,38 @@ public:
             return Status::OK();
         }
 
-        char* data_begin = (char*)&_data[0];
-        char* offset_ptr = (char*)&_data[_offsets_pos];
-
+        // Only the sizes are consumed for a length-only dictionary. Avoid
+        // constructing pointers outside an absent character buffer.
         for (uint32_t i = 0; i < _num_elems; ++i) {
-            uint32_t offset = decode_fixed32_le((uint8_t*)offset_ptr);
-            if (offset > _offsets_pos) {
-                return Status::Corruption(
-                        "file corruption: offsets pos beyonds data_size: {}, num_element: {}"
-                        ", offset_pos: {}, offset: {}",
-                        _data.size, _num_elems, _offsets_pos, offset);
+            const uint32_t begin = offset(i);
+            const uint32_t end = offset(i + 1);
+            if (end < begin || end > _offsets_pos) {
+                return Status::Corruption("Invalid dictionary range [{}, {}) for {} bytes", begin,
+                                          end, _offsets_pos);
             }
-            dict_word_info[i].data = data_begin + offset;
-            offset_ptr += sizeof(uint32_t);
+            dict_word_info[i].data = _options.only_read_offsets ? nullptr : _data.data + begin;
+            dict_word_info[i].size = end - begin;
         }
+        return Status::OK();
+    }
 
-        for (int i = 0; i < (int)_num_elems - 1; ++i) {
-            dict_word_info[i].size =
-                    (char*)dict_word_info[i + 1].data - (char*)dict_word_info[i].data;
+protected:
+    Status init_split() {
+        // The pre-decoder checked each varint and cached the cumulative offsets.
+        if (_data.size < 2 * SIZE_OF_INT32) {
+            return Status::Corruption("Missing split string trailer");
         }
-
-        dict_word_info[_num_elems - 1].size =
-                (data_begin + _offsets_pos) - (char*)dict_word_info[_num_elems - 1].data;
+        _offset_table = reinterpret_cast<const uint8_t*>(_data.data);
+        _num_elems = decode_fixed32_le(_offset_table + _data.size - SIZE_OF_INT32);
+        if (_data.size != (static_cast<size_t>(_num_elems) + 2) * SIZE_OF_INT32) {
+            return Status::Corruption("Invalid split string offset count {}", _num_elems);
+        }
+        _offsets_pos = guarded_offset(_num_elems);
+        _data = _options.string_payload;
+        if (!_options.only_read_offsets && _data.size != _offsets_pos) {
+            return Status::Corruption("Expected {} string bytes, got {}", _offsets_pos, _data.size);
+        }
+        _parsed = true;
         return Status::OK();
     }
 
@@ -352,9 +363,7 @@ private:
     }
 
     uint32_t guarded_offset(size_t idx) const {
-        const auto* p =
-                reinterpret_cast<const uint8_t*>(&_data[_offsets_pos + idx * SIZE_OF_INT32]);
-        return decode_fixed32_le(p);
+        return decode_fixed32_le(_offset_table + idx * SIZE_OF_INT32);
     }
 
     Slice _data;
@@ -363,6 +372,7 @@ private:
 
     uint32_t _num_elems;
     uint32_t _offsets_pos;
+    const uint8_t* _offset_table = nullptr;
 
     DorisVector<uint32_t> _offsets;
     DorisVector<StringRef> _binary_data;

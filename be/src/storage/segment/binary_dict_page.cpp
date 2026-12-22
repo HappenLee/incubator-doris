@@ -158,6 +158,10 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
 }
 
 Status BinaryDictPageBuilder::finish(OwnedSlice* slice) {
+    return finish_with_payload(slice, nullptr);
+}
+
+Status BinaryDictPageBuilder::finish_with_payload(OwnedSlice* slice, OwnedSlice* payload) {
     if (VLOG_DEBUG_IS_ON && _encoding_type == DICT_ENCODING) {
         VLOG_DEBUG << "dict page size:" << _dict_builder->size();
     }
@@ -185,12 +189,16 @@ Status BinaryDictPageBuilder::finish(OwnedSlice* slice) {
     }
 
     OwnedSlice data_slice;
-    RETURN_IF_ERROR(_plain_builder->finish(&data_slice));
+    RETURN_IF_ERROR(_plain_builder->finish_with_payload(&data_slice, payload));
+    // An old reader must reject a lengths-only fallback, even if the column
+    // started with ordinary dictionary IDs.
+    const auto encoding =
+            payload && !payload->slice().empty() ? SPLIT_BINARY_ENCODING : _encoding_type;
     // The outer page is assembled only once, after the encoded length is known.
     // Allocate it directly rather than retaining a full data_page_size per queued page.
     RETURN_IF_CATCH_EXCEPTION({
         *slice = OwnedSlice(BINARY_DICT_PAGE_HEADER_SIZE + data_slice.slice().size);
-        encode_fixed32_le(reinterpret_cast<uint8_t*>(slice->data()), _encoding_type);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(slice->data()), encoding);
         memcpy(slice->data() + BINARY_DICT_PAGE_HEADER_SIZE, data_slice.data(),
                data_slice.slice().size);
     });
@@ -231,8 +239,9 @@ uint64_t BinaryDictPageBuilder::size() const {
     return _dict_builder->size() + data_size;
 }
 
-Status BinaryDictPageBuilder::get_dictionary_page(OwnedSlice* dictionary_page) {
-    return _dict_builder->finish(dictionary_page);
+Status BinaryDictPageBuilder::get_dictionary_page(OwnedSlice* dictionary_page,
+                                                  OwnedSlice* payload) {
+    return _dict_builder->finish_with_payload(dictionary_page, payload);
 }
 
 Status BinaryDictPageBuilder::get_dictionary_page_encoding(EncodingTypePB* encoding) const {
@@ -282,6 +291,8 @@ Status BinaryDictPageDecoder::init() {
         _plain_decoder =
                 std::make_unique<BinaryPlainPageV2Decoder<FieldType::OLAP_FIELD_TYPE_VARCHAR>>(
                         _data, _options);
+    } else if (_encoding_type == SPLIT_BINARY_ENCODING) {
+        _plain_decoder = std::make_unique<SplitBinaryPageDecoder>(_data, _options);
     } else if (_encoding_type == PLAIN_ENCODING_V3) {
         // The V3 pre-decoder has already rewritten the inner page into the V1 layout, so the
         // V3 decoder (a BinaryPlainPageDecoder subclass) reads it like V1.
