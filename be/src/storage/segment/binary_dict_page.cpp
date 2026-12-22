@@ -341,15 +341,18 @@ Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
     const char* data = _data.data + _cur_index * _id_width;
     if (_options.only_read_offsets) {
         dst = dst->convert_to_predicate_column_if_dictionary();
-        RETURN_IF_CATCH_EXCEPTION({ _buffer.resize(*n); });
-        auto* lengths = reinterpret_cast<uint32_t*>(_buffer.data());
         visit_id_width(_id_width, [&]<typename T>() {
             const auto* ids = reinterpret_cast<const T*>(data);
-            for (size_t i = 0; i < *n; ++i) {
-                lengths[i] = cast_set<uint32_t>(_dict_word_info[ids[i]].size);
+            auto length_at = [&](size_t i) { return _dict_word_info[ids[i]].size; };
+            if (!append_direct_string_lengths(*dst, *n, length_at)) {
+                _buffer.resize(*n);
+                auto* lengths = reinterpret_cast<uint32_t*>(_buffer.data());
+                for (size_t i = 0; i < *n; ++i) {
+                    lengths[i] = cast_set<uint32_t>(length_at(i));
+                }
+                dst->insert_offsets_from_lengths(lengths, *n);
             }
         });
-        dst->insert_offsets_from_lengths(lengths, *n);
     } else if (_id_width == sizeof(int32_t)) {
         dst->insert_many_dict_data(reinterpret_cast<const int32_t*>(data), 0, _dict_word_info, *n,
                                    _num_dict_items);
@@ -414,11 +417,14 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
     }
     if (_options.only_read_offsets) {
         dst = dst->convert_to_predicate_column_if_dictionary();
-        auto* lengths = reinterpret_cast<uint32_t*>(buffer);
-        for (size_t i = 0; i < read_count; ++i) {
-            lengths[i] = cast_set<uint32_t>(_dict_word_info[buffer[i]].size);
+        auto length_at = [&](size_t i) { return _dict_word_info[buffer[i]].size; };
+        if (!append_direct_string_lengths(*dst, read_count, length_at)) {
+            auto* lengths = reinterpret_cast<uint32_t*>(buffer);
+            for (size_t i = 0; i < read_count; ++i) {
+                lengths[i] = cast_set<uint32_t>(length_at(i));
+            }
+            dst->insert_offsets_from_lengths(lengths, read_count);
         }
-        dst->insert_offsets_from_lengths(lengths, read_count);
     } else {
         dst->insert_many_dict_data(buffer, 0, _dict_word_info, read_count, _num_dict_items);
     }

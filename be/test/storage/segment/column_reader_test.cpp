@@ -1077,6 +1077,30 @@ protected:
         out = ColumnString::create();
         ASSERT_TRUE(iterator->read_by_rowids(rows.data(), rows.size(), out).ok());
         verify(*out, offsets_only, rows);
+
+        if (offsets_only) {
+            // Append two batches, then gather across both plain and dictionary pages.
+            ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
+            out = ColumnInt32::create();
+            count = 23;
+            ASSERT_TRUE(iterator->next_batch(&count, out).ok());
+            ASSERT_EQ(count, 23);
+            count = num_rows - count;
+            ASSERT_TRUE(iterator->next_batch(&count, out).ok());
+            ASSERT_EQ(out->size(), num_rows);
+            const auto& lengths = assert_cast<const ColumnInt32&>(*out).get_data();
+            for (size_t i = 0; i < num_rows; ++i) {
+                EXPECT_EQ(lengths[i], _values->get_data_at(i).size);
+            }
+
+            out = ColumnInt32::create();
+            ASSERT_TRUE(iterator->read_by_rowids(rows.data(), rows.size(), out).ok());
+            ASSERT_EQ(out->size(), rows.size());
+            const auto& gathered = assert_cast<const ColumnInt32&>(*out).get_data();
+            for (size_t i = 0; i < rows.size(); ++i) {
+                EXPECT_EQ(gathered[i], _values->get_data_at(rows[i]).size);
+            }
+        }
     }
 
     void check(bool split, bool overflow, CompressionTypePB compression, FieldType type) {

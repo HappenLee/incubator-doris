@@ -1946,6 +1946,11 @@ public class SessionVariable implements Serializable, Writable {
     )
     public boolean enablePruneNestedColumns = true;
 
+    @VarAttrDef.VarAttr(name = "enable_string_length_subcolumn", needForward = true, fuzzy = false,
+            varType = VariableAnnotation.EXPERIMENTAL,
+            description = "Decode byte lengths directly for length-only string scans")
+    public boolean enableStringLengthSubcolumn = false;
+
     public boolean enableTopnLazyMaterialization() {
         return ConnectContext.get() != null
                 && ConnectContext.get().getSessionVariable().topNLazyMaterializationThreshold > 0;

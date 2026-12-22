@@ -28,8 +28,11 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include "common/logging.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
 #include "storage/olap_common.h"
 #include "storage/segment/options.h"
@@ -42,6 +45,23 @@
 
 namespace doris {
 namespace segment_v2 {
+
+// A pushed-down length() targets an INT slot. Other OFFSET consumers still
+// expect a string column with cumulative offsets, even without its payload.
+template <typename LengthAt>
+bool append_direct_string_lengths(IColumn& dst, size_t count, LengthAt length_at) {
+    auto* column = check_and_get_column<ColumnInt32>(dst);
+    if (!column) {
+        return false;
+    }
+    auto& values = column->get_data();
+    const size_t start = values.size();
+    values.resize(start + count);
+    for (size_t i = 0; i < count; ++i) {
+        values[start + i] = cast_set<int32_t>(length_at(i));
+    }
+    return true;
+}
 
 template <FieldType Type>
 class BinaryPlainPageBuilder : public PageBuilderHelper<BinaryPlainPageBuilder<Type>> {
@@ -204,15 +224,16 @@ public:
         const size_t max_fetch = std::min(*n, static_cast<size_t>(_num_elems - _cur_idx));
 
         if (_options.only_read_offsets) {
-            // OFFSET_ONLY mode: read string lengths from page offset trailer
-            // without copying actual char data. This allows length() to work.
-            _offsets.resize(max_fetch);
-            for (size_t i = 0; i < max_fetch; ++i) {
-                uint32_t str_start = offset(_cur_idx + i);
-                uint32_t str_end = offset(_cur_idx + i + 1);
-                _offsets[i] = str_end - str_start;
+            auto length_at = [&](size_t i) {
+                return offset(_cur_idx + i + 1) - offset(_cur_idx + i);
+            };
+            if (!append_direct_string_lengths(*dst, max_fetch, length_at)) {
+                _offsets.resize(max_fetch);
+                for (size_t i = 0; i < max_fetch; ++i) {
+                    _offsets[i] = length_at(i);
+                }
+                dst->insert_offsets_from_lengths(_offsets.data(), max_fetch);
             }
-            dst->insert_offsets_from_lengths(_offsets.data(), max_fetch);
             _cur_idx += max_fetch;
             *n = max_fetch;
             return Status::OK();
@@ -255,23 +276,24 @@ public:
         auto total = *n;
 
         if (_options.only_read_offsets) {
-            // OFFSET_ONLY mode: read string lengths from page offset trailer
-            // without copying actual char data. This allows length() to work.
-            size_t read_count = 0;
-            PageGatherScratch<uint32_t> scratch;
-            auto* lengths =
-                    scratch.prepare(rowids, total, page_first_ordinal, _num_elems, _offsets);
-            for (size_t i = 0; i < total; ++i) {
-                ordinal_t ord = rowids[i] - page_first_ordinal;
-                if (UNLIKELY(ord >= _num_elems)) {
-                    break;
-                }
-                uint32_t str_start = offset(ord);
-                uint32_t str_end = offset(ord + 1);
-                lengths[read_count] = str_end - str_start;
-                read_count++;
+            // Rowids are ordered and a request can span page boundaries.
+            size_t read_count = total;
+            if (rowids[total - 1] - page_first_ordinal >= _num_elems) {
+                read_count =
+                        std::lower_bound(rowids, rowids + total, page_first_ordinal + _num_elems) -
+                        rowids;
             }
-            if (read_count > 0) {
+            auto length_at = [&](size_t i) {
+                const ordinal_t ord = rowids[i] - page_first_ordinal;
+                return offset(ord + 1) - offset(ord);
+            };
+            if (read_count && !append_direct_string_lengths(*dst, read_count, length_at)) {
+                PageGatherScratch<uint32_t> scratch;
+                auto* lengths = scratch.prepare(rowids, read_count, page_first_ordinal, _num_elems,
+                                                _offsets);
+                for (size_t i = 0; i < read_count; ++i) {
+                    lengths[i] = length_at(i);
+                }
                 dst->insert_offsets_from_lengths(lengths, read_count);
             }
             *n = read_count;
